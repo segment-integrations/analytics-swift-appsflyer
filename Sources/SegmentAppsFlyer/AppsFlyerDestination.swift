@@ -1,7 +1,7 @@
 //
-//  AppsFlyerDestination.swift
+// AppsFlyerDestination.swift
 //
-//  Created by Alan Charles on 6/22/21.
+// Created by Alan Charles on 6/22/21.
 //
 
 // MIT License
@@ -25,363 +25,350 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
-//
-// *** To Implement Deep Linking functionality reference: https://support.appsflyer.com/hc/en-us/articles/208874366 ****
 
-import Foundation
-import UIKit
-import Segment
-import StoreKit
 import AppsFlyerLib
+import Foundation
+import Segment
 
 @objc(SEGAppsFlyerDestination)
 public class ObjCSegmentAppsFlyer: NSObject, ObjCPlugin, ObjCPluginShim {
     public func instance() -> EventPlugin { return AppsFlyerDestination() }
 }
 
-public class AppsFlyerDestination: UIResponder, DestinationPlugin  {
-    public let timeline = Timeline()
-    public let type = PluginType.destination
-    public let key = "AppsFlyer"
-    
-    public weak var analytics: Analytics?
-    
-    fileprivate var settings: AppsFlyerSettings? = nil
+/// Bridges Segment Analytics-Swift and the AppsFlyer SDK adapter channel.
+/// The host app owns AppsFlyer setup and start; this destination never touches either.
+public final class AppsFlyerDestination: NSObject, DestinationPlugin, VersionedPlugin, AdapterListener {
+    private static let installSentKey = "AF_Install_Attr_Sent"
+    private static let filteredEvents: Set<String> = [
+        "Install Attributed", "Organic Install", "Deep Link Opened", "Direct Deep Link",
+        "Deferred Deep Link", "Application Backgrounded", "Application Opened", "Application Foregrounded",
+    ]
 
-    private weak var segDelegate: AppsFlyerLibDelegate?
-    private weak var segDLDelegate: DeepLinkDelegate?
-
-    private var isFirstLaunch = true
-    private var manualMode: Bool = false
-
-    // MARK: - Initialization
-
-    /// Creates and returns an AppsFlyer destination plugin for the Segment SDK
-    ///
-    /// See ``AppsFlyerDestination`` for more information
-    ///
-    /// - Parameters:
-    ///   - segDelegate: When provided, this delegate will get called back for all AppsFlyerDelegate methods - ``onConversionDataSuccess(_:)``, ``onConversionDataFail(_:)``, ``onAppOpenAttribution(_:)``, ``onAppOpenAttributionFailure(_:)``
-    ///   - segDLDelegate: When provided, this delegate will get called back for all DeepLinkDelegate routines, or just ``didResolveDeeplink``
-    public init(segDelegate: AppsFlyerLibDelegate? = nil,
-                segDLDelegate: DeepLinkDelegate? = nil,
-                manualMode: Bool = false) {
-        self.segDelegate = segDelegate
-        self.segDLDelegate = segDLDelegate
-        self.manualMode = manualMode
+    private enum ConversionResult {
+        case success([String: Any])
+        case failure(Error)
     }
+
+    public let key = "AppsFlyer"
+    public let type = PluginType.destination
+    public let timeline = Timeline()
+    public var analytics: Analytics? {
+        get { lock.lock(); defer { lock.unlock() }; return _analytics }
+        set { lock.lock(); defer { lock.unlock() }; _analytics = newValue }
+    }
+
+    private let register: (AdapterListener) -> AdapterReporter?
+    private let unregister: (AdapterListener) -> Void
+    private let userDefaults: UserDefaults
+    private let trackOverride: ((String, [String: Any]?) -> Void)?
+
+    // Guards the state below. Segment and reporter calls happen outside it.
+    private let lock = NSLock()
+    private var reporter: AdapterReporter?
+    private var isShutDown = false
+    private var attributionEnabled = false
+    private var pending: ConversionResult?
+    private weak var _analytics: Analytics?
+    private var pendingDeepLinks: [(name: String, properties: [String: Any])] = []
+
+    // Serializes the sent-once check, the Install Attributed track, and the flag write.
+    private let installLock = NSLock()
+    // Serializes adapter registration (always acquired outside `lock`).
+    private let registerLock = NSLock()
+
+    public override convenience init() {
+        self.init(
+            register: { AppsFlyerLib.shared().registerAdapterListener($0) },
+            unregister: { AppsFlyerLib.shared().unregisterAdapterListener($0) },
+            userDefaults: .standard,
+            track: nil
+        )
+    }
+
+    // The SDK never replays results to a late listener, so register here and not at the first settings update.
+    init(
+        register: @escaping (AdapterListener) -> AdapterReporter?,
+        unregister: @escaping (AdapterListener) -> Void,
+        userDefaults: UserDefaults,
+        track: ((String, [String: Any]?) -> Void)?
+    ) {
+        self.register = register
+        self.unregister = unregister
+        self.userDefaults = userDefaults
+        self.trackOverride = track
+        super.init()
+        registerAndReportPluginInfo()
+    }
+
+    public static func version() -> String { __destination_version }
 
     // MARK: - Plugin
+
     public func update(settings: Settings, type: UpdateType) {
-        // we've already set up this singleton SDK, can't do it again, so skip.
-        guard type == .initial else { return }
-        
-        guard let settings: AppsFlyerSettings = settings.integrationSettings(forPlugin: self) else { return }
-        self.settings = settings
-        
-        AppsFlyerLib.shared().appsFlyerDevKey = settings.appsFlyerDevKey
-        AppsFlyerLib.shared().appleAppID = settings.appleAppID
-        AppsFlyerLib.shared().setPluginInfo(plugin:Plugin.segment, version:"2.0.0", additionalParams:["Segment":"Analytics-Swift","Platform":"iOS"])
-        
-        // Commented this in order to let the developer set it as suits them.
-        // It is available by the developer with AppsFlyerLib.shared() on their iOS native code.
-        // AppsFlyerLib.shared().waitForATTUserAuthorization(timeoutInterval: 60) //OPTIONAL
-        AppsFlyerLib.shared().deepLinkDelegate = self //OPTIONAL
-        // AppsFlyerLib.shared().isDebug = true
-        
-        let trackAttributionData = settings.trackAttributionData
-        
-        if trackAttributionData ?? false {
-            AppsFlyerLib.shared().delegate = self
-        }
+        let integration = settings.integrationSettings(forKey: key)
 
-        // Manual mode is a mode which let's the developer the abillity to start the SDK.
-        // Once setting manualMode=true in the init, the develper should use startAppsflyerSDK method to start the SDK.
-        // Once started the SDK it will be start automatically by the life cycle - didBecomeActiveNotification.
-        if (!manualMode){
-            startAFSDK()
-            NotificationCenter.default.addObserver(self, selector: #selector(listenerStartSDK), name: UIApplication.didBecomeActiveNotification, object: nil)
+        lock.lock()
+        let needsRetry = !isShutDown && reporter == nil
+        var held: ConversionResult?
+        // On an offline first launch Segment delivers built-in defaults with no AppsFlyer entry.
+        if !isShutDown, let integration {
+            attributionEnabled = Self.isTrue(integration["trackAttributionData"])
+            if attributionEnabled, _analytics != nil || trackOverride != nil {
+                held = pending
+                pending = nil
+            }
         }
+        lock.unlock()
+
+        if needsRetry { registerAndReportPluginInfo() }
+        if let held { forward(held) }
     }
 
-// This is for the Manual Mode !
-// Once calling this function every didBecomeActive start will be called.
-    public func startAppsflyerSDK(){
-        startAFSDK()
-        NotificationCenter.default.addObserver(self, selector: #selector(listenerStartSDK), name: UIApplication.didBecomeActiveNotification, object: nil)
+    // Segment gives a re-added instance a refresh, not an initial update, so a destination that was shut down
+    // registers again here.
+    public func configure(analytics: Analytics) {
+        lock.lock()
+        _analytics = analytics
+        let deepLinks = pendingDeepLinks
+        pendingDeepLinks = []
+        let wasShutDown = isShutDown
+        isShutDown = false
+        var held: ConversionResult?
+        if attributionEnabled {
+            held = pending
+            pending = nil
+        }
+        lock.unlock()
+        apply { $0.configure(analytics: analytics) }
+        for link in deepLinks { emit(link.name, link.properties) }
+        if let held { forward(held) }
+        if wasShutDown { registerAndReportPluginInfo() }
     }
 
-    private func startAFSDK() {
-        AppsFlyerLib.shared().start()
+    // The SDK holds the listener weakly, but a host can keep a removed destination alive.
+    public func shutdown() {
+        registerLock.lock()
+        defer { registerLock.unlock() }
+        lock.lock()
+        reporter = nil
+        isShutDown = true
+        _analytics = nil
+        pending = nil
+        pendingDeepLinks = []
+        lock.unlock()
+        unregister(self)
     }
 
-    @objc func listenerStartSDK() {
-        if(isFirstLaunch){
-            isFirstLaunch = false
-            return
-        }
-        startAFSDK()
-    }
-    
-    public func identify(event: IdentifyEvent) -> IdentifyEvent? {
-        if let userId = event.userId, userId.count > 0 {
-            AppsFlyerLib.shared().customerUserID = userId
-        }
-        
-        if let traits = event.traits?.dictionaryValue {
-            var afTraits: [AnyHashable: Any] = [:]
-            
-            if let email = traits["email"] as? String {
-                afTraits["email"] = email
-            }
-            
-            if let firstName = traits["firstName"] as? String {
-                afTraits["firstName"] = firstName
-            }
-            
-            if let lastName = traits["lastName"] as? String {
-                afTraits["lastName"] = lastName
-            }
+    public func identify(event: IdentifyEvent) -> IdentifyEvent? { event }
 
-            if let username = traits["username"] as? String {
-                afTraits["username"] = username
-            }
-            
-            if traits["currencyCode"] != nil {
-                AppsFlyerLib.shared().currencyCode = traits["currencyCode"] as? String
-            }
-            
-            AppsFlyerLib.shared().customData = afTraits 
-        }
-        
-        return event
-    }
-    
     public func track(event: TrackEvent) -> TrackEvent? {
-        // Verify we are not looping an event.
-        if(event.event == "Install Attributed" || 
-            event.event == "Organic Install" || 
-            event.event == "Deep Link Opened" ||
-            event.event == "Direct Deep Link" ||
-            event.event == "Deferred Deep Link" ||
-            event.event == "Application Backgrounded" ||
-            event.event == "Application Opened" ||
-            event.event == "Application Foregrounded" ){
-                return nil
-            }
-        var properties = event.properties?.dictionaryValue
-        
-        let revenue: Double? = extractRevenue(key: "revenue", from: properties)
-        let currency: String? = extractCurrency(key: "currency", from: properties)
-        
-        if let afRevenue = revenue, let afCurrency = currency {
-            properties?["af_revenue"] = afRevenue
-            properties?["af_currency"] = afCurrency
-            
-            properties?.removeValue(forKey: "revenue")
-            properties?.removeValue(forKey: "currency")     
+        guard !Self.filteredEvents.contains(event.event) else { return nil }
+
+        var values = event.properties?.dictionaryValue ?? [:]
+        if let revenue = Self.revenue(values["revenue"]),
+           let currency = values["currency"] as? String {
+            values["af_revenue"] = revenue
+            values["af_currency"] = currency
+            values.removeValue(forKey: "revenue")
+            values.removeValue(forKey: "currency")
         }
 
-        AppsFlyerLib.shared().logEvent(event.event, withValues: properties)
+        lock.lock()
+        var currentReporter = reporter
+        let shouldRetry = !isShutDown && currentReporter == nil
+        lock.unlock()
+
+        if shouldRetry {
+            currentReporter = registerAndReportPluginInfo()
+        }
+
+        guard let currentReporter else {
+            analytics?.log(message: "AppsFlyer SDK unavailable; dropped event '\(event.event)'")
+            return event
+        }
+        currentReporter.reportEvent(name: event.event, values: values)
         return event
     }
-}
 
-extension AppsFlyerDestination: RemoteNotifications, iOSLifecycle {
-    public func openURL(_ url: URL, options: [UIApplication.OpenURLOptionsKey : Any]) {
-        AppsFlyerLib.shared().handleOpen(url, options: options)
+    // MARK: - AdapterListener
+
+    public func onConversionDataReady(data: [String: Any]) { handle(.success(data)) }
+
+    public func onConversionDataFailed(error: Error) { handle(.failure(error)) }
+
+    public func onDeepLinkResolved(result: DeepLinkResult) {
+        let link = result.deepLink
+        forwardDeepLink(
+            status: result.status,
+            isDeferred: link?.isDeferred ?? false,
+            mediaSource: link?.mediaSource,
+            campaign: link?.campaign,
+            deeplinkValue: link?.deeplinkValue
+        )
     }
-    
-    public func receivedRemoteNotification(userInfo: [AnyHashable: Any]) {
-        AppsFlyerLib.shared().handlePushNotification(userInfo)
+
+    // Takes plain values because the SDK's deep link classes can't be constructed in tests.
+    func forwardDeepLink(
+        status: DeepLinkResultStatus,
+        isDeferred: Bool,
+        mediaSource: String?,
+        campaign: String?,
+        deeplinkValue: String?
+    ) {
+        guard status == .found else {
+            analytics?.log(message: "AppsFlyer deep link not resolved (status: \(status.rawValue))")
+            return
+        }
+        let name = isDeferred ? "Deferred Deep Link" : "Direct Deep Link"
+        let properties: [String: Any] = [
+            "provider": "AppsFlyer",
+            "campaign": "source=\(mediaSource ?? "");name=\(campaign ?? "");product=\(deeplinkValue ?? "")",
+        ]
+        // The listener registers before configure(analytics:), so hold a link that arrives in that gap.
+        lock.lock()
+        if isShutDown {
+            lock.unlock()
+            return
+        }
+        if trackOverride == nil, _analytics == nil {
+            pendingDeepLinks.append((name, properties))
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+        emit(name, properties)
     }
-}
 
-//MARK: - UserActivities Protocol
+    // MARK: - Private
 
-extension AppsFlyerDestination: UserActivities {
-    public func continueUserActivity(_ activity: NSUserActivity) {
-        AppsFlyerLib.shared().continue(activity, restorationHandler: nil)
-    }
-}
+    @discardableResult
+    private func registerAndReportPluginInfo() -> AdapterReporter? {
+        registerLock.lock()
+        defer { registerLock.unlock() }
 
-
-//MARK: - Support methods
-// matches existing AppsFlyer Destination to set revenue and currency as reserved properties
-// https://github.com/AppsFlyerSDK/segment-appsflyer-ios/blob/master/segment-appsflyer-ios/Classes/SEGAppsFlyerIntegration.m#L148
-extension AppsFlyerDestination {
-    internal func extractRevenue(key: String, from properties: [String: Any]?) -> Double? {
-        guard let value = properties?[key] else {
+        lock.lock()
+        if isShutDown {
+            lock.unlock()
             return nil
         }
-        
-        if let doubleValue = value as? Double {
-            return doubleValue
-        } else if let stringValue = value as? String {
-            return Double(stringValue)
+        if let existing = reporter {
+            lock.unlock()
+            return existing
         }
-        
-        return nil
-    }
-    
-    
-    internal func extractCurrency(key: String, from properties: [String: Any]?) -> String? {
-        guard let value = properties?[key] else {
+        lock.unlock()
+
+        guard let newReporter = register(self) else { return nil }
+        lock.lock()
+        let aborted = isShutDown
+        lock.unlock()
+        if aborted {
+            unregister(self)
             return nil
         }
-        
-        if let stringValue = value as? String {
-            return stringValue
-        }
-        
-        return nil
+        newReporter.reportPluginInfo(
+            plugin: .segment,
+            version: Self.version(),
+            additionalParams: ["Segment": "Analytics-Swift", "Platform": "iOS"]
+        )
+        lock.lock()
+        reporter = newReporter
+        lock.unlock()
+        return newReporter
     }
-    
-}
 
-// MARK: - AppsFlyer Lib Delegate conformance
-
-extension AppsFlyerDestination: AppsFlyerLibDelegate {
-    public func onConversionDataSuccess(_ conversionInfo: [AnyHashable : Any]) {
-        guard let firstLaunchFlag = conversionInfo["is_first_launch"] as? Int else {
+    private func handle(_ result: ConversionResult) {
+        lock.lock()
+        if isShutDown {
+            lock.unlock()
             return
         }
-        
-        guard let status = conversionInfo["af_status"] as? String else {
-            return
-        }
-        
-        if (firstLaunchFlag == 1) {
-            segDelegate?.onConversionDataSuccess(conversionInfo)
-            if (status == "Non-organic") {
-                if let mediaSource = conversionInfo["media_source"] , let campaign = conversionInfo["campaign"], let adgroup = conversionInfo["adgroup"]{
-                    
-                    let campaign: [String: Any] = [
-                        "source": mediaSource,
-                        "name": campaign,
-                        "ad_group": adgroup
-                    ]
+        let forwardNow = attributionEnabled && (_analytics != nil || trackOverride != nil)
+        if !forwardNow { pending = result }
+        lock.unlock()
 
-                    var properties: [String: Any] = [
-                        "provider": "AppsFlyer",
-                        "campaign": campaign
-                    ]
-                    
-                    if let conversionInfo = conversionInfo as? [String: Any] {
-                        properties.merge(conversionInfo) { current, _ in
-                            return current
-                        }
-                        // removed already-mapped special fields
-                        properties.removeValue(forKey: "media_source")
-                        properties.removeValue(forKey: "adgroup")
-                    }
-                    analytics?.track(name: "Install Attributed", properties: properties)
-                    
-                }
-            } else {
-                analytics?.track(name: "Organic Install")
-            }
+        if forwardNow { forward(result) }
+    }
+
+    private func forward(_ result: ConversionResult) {
+        switch result {
+        case .success(let data):
+            forwardInstallAttributed(data)
+        case .failure(let error):
+            analytics?.log(message: "AppsFlyer conversion data failed: \(error)")
         }
     }
-    
-    public func onConversionDataFail(_ error: Error) {
-        segDelegate?.onConversionDataFail(error)
-    }
-    
-    
-    public func onAppOpenAttribution(_ attributionData: [AnyHashable: Any]) {
-        segDelegate?.onAppOpenAttribution?(attributionData)
-        if let media_source = attributionData["media_source"] , let campaign = attributionData["campaign"],
-           let referrer  = attributionData["http_referrer"] {
-            
-            let campaign: [String: Any] = [
-                "source": media_source,
-                "name": campaign,
-                "url": referrer
-            ]
-            let campaignStr = (campaign.compactMap({ (key, value) -> String in
-                return "\(key)=\(value)"
-            }) as Array).joined(separator: ";")
-            let properties: [String: Codable] = [
-                "provider": "AppsFlyer",
-                "campaign": campaignStr
-            ]
-            
-            analytics?.track(name: "Deep Link Opened", properties: properties)
-        }
-    }
-    
-    
-    public func onAppOpenAttributionFailure(_ error: Error) {
-        segDelegate?.onAppOpenAttributionFailure?(error)
-    }
-}
 
-extension AppsFlyerDestination: VersionedPlugin {
-    public static func version() -> String {
-        return __destination_version
-    }
-}
+    private func forwardInstallAttributed(_ data: [String: Any]) {
+        installLock.lock()
+        defer { installLock.unlock() }
+        guard !userDefaults.bool(forKey: Self.installSentKey) else { return }
 
-//MARK: - AppsFlyer DeepLink Delegate conformance
-
-extension AppsFlyerDestination: DeepLinkDelegate, UIApplicationDelegate {
-    
-    public func didResolveDeepLink(_ result: DeepLinkResult) {
-        segDLDelegate?.didResolveDeepLink?(result)
-        switch result.status {
-        case .notFound:
-            analytics?.log(message: "AppsFlyer: Deep link not found")
-            return
-        case .failure:
-            analytics?.log(message: "AppsFlyer: Deep link failure!")
-            return
-        case .found:
-            analytics?.log(message: "AppsFlyer Deep link found")
-        }
-        
-        guard let deepLinkObj:DeepLink = result.deepLink else { return }
-        
-        if (deepLinkObj.isDeferred == true) {
-            
-            let campaign: [String: Any] = [
-                "source": deepLinkObj.mediaSource ?? "",
-                "name": deepLinkObj.campaign ?? "",
-                "product": deepLinkObj.deeplinkValue ?? ""
+        let sent: Bool
+        if (data["af_status"] as? String)?.caseInsensitiveCompare("Non-organic") == .orderedSame {
+            var properties = data
+            properties["provider"] = "AppsFlyer"
+            properties["campaign"] = [
+                "source": (data["media_source"] as? String) ?? "",
+                "name": (data["campaign"] as? String) ?? "",
+                "ad_group": (data["adgroup"] as? String) ?? "",
             ]
-            let campaignStr = (campaign.compactMap({ (key, value) -> String in
-                return "\(key)=\(value)"
-            }) as Array).joined(separator: ";")
-            let properties: [String: Codable] = [
-                "provider": "AppsFlyer",
-                "campaign": campaignStr
-            ]
-            
-            analytics?.track(name: "Deferred Deep Link", properties: properties)
-            
+            properties["media_source"] = nil
+            properties["adgroup"] = nil
+            sent = emit("Install Attributed", properties)
         } else {
-            
-            let campaign: [String: Any] = [
-                "source": deepLinkObj.mediaSource ?? "",
-                "name": deepLinkObj.campaign ?? "",
-                "product": deepLinkObj.deeplinkValue ?? ""
-            ]
-            let campaignStr = (campaign.compactMap({ (key, value) -> String in
-                return "\(key)=\(value)"
-            }) as Array).joined(separator: ";")
-            let properties: [String: Codable] = [
-                "provider": "AppsFlyer",
-                "campaign": campaignStr
-            ]
-            
-            analytics?.track(name: "Direct Deep Link", properties: properties)
-            
+            sent = emit("Organic Install", nil)
+        }
+
+        if sent {
+            userDefaults.set(true, forKey: Self.installSentKey)
         }
     }
-}
 
-private struct AppsFlyerSettings: Codable {
-    let appsFlyerDevKey: String
-    let appleAppID: String
-    let trackAttributionData: Bool?
+    @discardableResult
+    private func emit(_ name: String, _ properties: [String: Any]?) -> Bool {
+        if let trackOverride {
+            trackOverride(name, properties)
+            return true
+        }
+        guard let analytics else { return false }
+        if let properties {
+            // analytics.track swallows encoding errors and sends the event without properties.
+            do {
+                _ = try JSON(properties)
+            } catch {
+                analytics.log(message: "AppsFlyer failed to encode \(name) properties: \(error)")
+                return false
+            }
+            analytics.track(name: name, properties: properties)
+        } else {
+            analytics.track(name: name)
+        }
+        return true
+    }
+
+    private static func isTrue(_ value: Any?) -> Bool {
+        switch value {
+        case let number as NSNumber:
+            if CFGetTypeID(number) == CFBooleanGetTypeID() { return number.boolValue }
+            return number.doubleValue == 1.0
+        case let string as String:
+            return ["true", "1", "yes"].contains(string.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        default:
+            return false
+        }
+    }
+
+    private static func revenue(_ value: Any?) -> NSNumber? {
+        switch value {
+        case let number as NSNumber:
+            // A Swift Bool bridges to NSNumber; `revenue: true` is not a number.
+            guard CFGetTypeID(number) != CFBooleanGetTypeID(), number.doubleValue.isFinite else { return nil }
+            return number
+        case let string as String:
+            guard let parsed = Double(string), parsed.isFinite else { return nil }
+            return NSNumber(value: parsed)
+        default:
+            return nil
+        }
+    }
 }
